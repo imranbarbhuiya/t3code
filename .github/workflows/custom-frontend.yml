@@ -1,0 +1,141 @@
+name: Custom frontend
+
+# Builds upstream's web app at each new nightly tag with the `status-filter` patch on top and
+# publishes it as a `frontend-<tag>` release. The Mac downloads the build matching its installed
+# T3 version and loads it as a custom frontend. A failed tag gets a draft release so the schedule
+# skips it, and wakes a T3 task that fixes the patch and reruns with `rebuild`.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream nightly tag to build (default the 3 newest without a build)
+        required: false
+        type: string
+      rebuild:
+        description: Replace the existing build or failure marker for that tag
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: custom-frontend
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/pingdotgg/t3code.git
+  PATCH_BRANCH: status-filter
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tags: ${{ steps.pick.outputs.tags }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_TAG:-}" ]]; then
+            [[ "$INPUT_TAG" =~ ^v[0-9.]+-nightly\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag: $INPUT_TAG"; exit 1; }
+            candidates="$INPUT_TAG"
+          else
+            candidates="$(git ls-remote --tags --refs "$UPSTREAM" 'v*-nightly.*' | sed 's#.*refs/tags/##' | sort -V | tail -n 3)"
+          fi
+          pending=()
+          for tag in $candidates; do
+            if [[ "${REBUILD:-false}" != "true" ]] && gh release view "frontend-$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              continue
+            fi
+            pending+=("$tag")
+          done
+          echo "tags=$(printf '%s\n' "${pending[@]}" | jq -R . | jq -sc 'map(select(length > 0))')" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tags != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJson(needs.plan.outputs.tags) }}
+    env:
+      TAG: ${{ matrix.tag }}
+    steps:
+      - name: Check out the tag with the patch
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add upstream "$UPSTREAM"
+          git remote add fork "https://github.com/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch -q --filter=blob:none upstream main "refs/tags/$TAG:refs/tags/$TAG"
+          git fetch -q --filter=blob:none fork "$PATCH_BRANCH"
+          git -c advice.detachedHead=false checkout -q "$TAG"
+          patch="$(git rev-list --reverse "fork/$PATCH_BRANCH" --not upstream/main)"
+          [[ -n "$patch" ]] || { echo "no patch commits on $PATCH_BRANCH"; exit 1; }
+          git -c user.name=custom-frontend -c user.email=custom-frontend@users.noreply.github.com cherry-pick $patch
+          echo "PATCH_HEAD=$(git rev-parse --short HEAD)" >>"$GITHUB_ENV"
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: |
+            args:
+              - --frozen-lockfile
+              - --filter=@t3tools/scripts...
+              - --filter=@t3tools/web...
+
+      - name: Type-check, test and build
+        working-directory: apps/web
+        run: |
+          set -euo pipefail
+          if ! out="$(vp exec effect-tsgo tsrs --noEmit 2>&1)"; then
+            printf '%s\n' "$out" | grep -v 'suggestion TS' || true
+            exit 1
+          fi
+          vp test run --project unit --maxWorkers=2 \
+            src/components/sidebar/threadStateFilter.test.ts src/components/Sidebar.logic.test.ts
+          vp build
+          test -f dist/index.html
+          tar -C dist -czf "$RUNNER_TEMP/custom-frontend.tar.gz" .
+          (cd "$RUNNER_TEMP" && sha256sum custom-frontend.tar.gz >custom-frontend.tar.gz.sha256)
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete "frontend-$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "frontend-$TAG" -R "$GITHUB_REPOSITORY" --latest=false \
+            --title "Custom frontend for $TAG" \
+            --notes "Upstream $TAG with the $PATCH_BRANCH patch ($PATCH_HEAD)." \
+            "$RUNNER_TEMP/custom-frontend.tar.gz" "$RUNNER_TEMP/custom-frontend.tar.gz.sha256"
+
+      - name: Mark the failure and wake the fix-it task
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          T3_FIX_WEBHOOK: ${{ secrets.T3_FIX_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh release delete "frontend-$TAG" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          gh release create "frontend-$TAG" -R "$GITHUB_REPOSITORY" --draft \
+            --title "frontend-$TAG (build failed)" --notes "Build failed: $RUN_URL" || true
+          if [[ -n "${T3_FIX_WEBHOOK:-}" ]]; then
+            curl -fsS -m 20 -X POST -H 'Content-Type: application/json' \
+              --data "{\"group\":\"custom-frontend\",\"tag\":\"$TAG\",\"run\":\"$RUN_URL\"}" \
+              "$T3_FIX_WEBHOOK" >/dev/null || echo "could not reach the T3 webhook"
+          fi
