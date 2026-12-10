@@ -218,6 +218,7 @@ import {
   BrowserPreviewUnavailableError,
   isBrowserSettingsReadError,
 } from "../browser/openFileInPreview";
+import { isHtmlFile, openFileUrlInSystemBrowser } from "../browser/openFileInSystemBrowser";
 import { resolveLinkTarget } from "../browser/browserLinkTarget";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 import { IssueLinkPreview, IssueLinkPreviewFallback } from "./issue/IssueLinkPreview";
@@ -1147,6 +1148,31 @@ function useChatMarkdownState(
       openPreview,
     });
   };
+  const openHtmlFileInSystemBrowser = async (
+    path: string,
+    resolveAbsolutePath: () => Promise<string>,
+  ) => {
+    // The real file keeps storage, dialogs and reloads; its signed URL is sandboxed and expires.
+    if (environmentId !== null && canUseShellActions && availableEditors.includes("file-manager")) {
+      return openInEditor({
+        environmentId,
+        input: { cwd: await resolveAbsolutePath(), editor: "file-manager", position: {} },
+      });
+    }
+    const preparedConnection = threadRef ? readPreparedConnection(threadRef.environmentId) : null;
+    const api = readLocalApi();
+    if (!threadRef || preparedConnection === null || !api) {
+      throw new Error(gt`Environment is not connected.`);
+    }
+    return openFileUrlInSystemBrowser({
+      threadRef,
+      filePath: path,
+      workspaceRoot: cwd,
+      httpBaseUrl: preparedConnection.httpBaseUrl,
+      createAssetUrl,
+      openExternal: api.shell.openExternal,
+    });
+  };
   const findWorkspaceFileMatch = async (fileLinkMeta: MarkdownFileLinkMeta) => {
     const workspaceRelativePath = fileLinkMeta.workspaceLookupPath;
     if (
@@ -1407,6 +1433,15 @@ function useChatMarkdownState(
         onOpenInBrowser={
           canPreviewFiles && isBrowserPreviewFile(fileLinkMeta.filePath)
             ? () => openMarkdownFileInPreview(fileLinkMeta.filePath)
+            : undefined
+        }
+        onOpenInSystemBrowser={
+          threadRef && isHtmlFile(fileLinkMeta.filePath)
+            ? () =>
+                openHtmlFileInSystemBrowser(
+                  fileLinkMeta.filePath,
+                  async () => (await resolveHostPath()).absolutePath,
+                )
             : undefined
         }
       >
