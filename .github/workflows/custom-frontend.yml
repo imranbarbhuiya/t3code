@@ -106,8 +106,11 @@ jobs:
             printf '%s\n' "$out" | grep -v 'suggestion TS' || true
             exit 1
           fi
+          # The unit tests the patch adds or changes, plus the sidebar logic it builds on.
+          mapfile -t patch_tests < <(git diff --name-only --relative "$TAG" HEAD -- src |
+            grep -E '\.test\.tsx?$' | grep -v '\.browser\.test\.' || true)
           vp test run --project unit --maxWorkers=2 \
-            src/components/sidebar/threadStateFilter.test.ts src/components/Sidebar.logic.test.ts
+            src/components/Sidebar.logic.test.ts "${patch_tests[@]}"
           vp build
           test -f dist/index.html
           tar -C dist -czf "$RUNNER_TEMP/custom-frontend.tar.gz" .
