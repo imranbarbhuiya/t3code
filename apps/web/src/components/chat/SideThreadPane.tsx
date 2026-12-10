@@ -56,6 +56,7 @@ import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { AgentElapsed } from "./AgentElapsed";
+import { SideChatHistoryMenu } from "./SideChatHistoryMenu";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { closeThreadFindIn } from "./threadFindStore";
@@ -351,6 +352,7 @@ export default function SideThreadPane(props: {
           <h2 className="min-w-0 flex-1 truncate text-xs font-medium" dir={textDirection(title)}>
             {title}
           </h2>
+          <SideChatHistoryMenu parentRef={parentRef} currentThreadId={threadId} />
           <SharedTooltipTrigger
             render={
               <Button
