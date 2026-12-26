@@ -149,3 +149,31 @@ jobs:
               --data "{\"group\":\"custom-frontend\",\"tag\":\"$TAG\",\"run\":\"$RUN_URL\"}" \
               "$T3_FIX_WEBHOOK" >/dev/null || echo "could not reach the T3 webhook"
           fi
+
+  # The fix-it task can be cut off, for example when T3 Code restarts. While the newest nightly
+  # stays failed, wake the task again about every 3 hours for a day.
+  remind:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          T3_FIX_WEBHOOK: ${{ secrets.T3_FIX_WEBHOOK }}
+        run: |
+          set -euo pipefail
+          tag="$(git ls-remote --tags --refs "$UPSTREAM" 'v*-nightly.*' | sed 's#.*refs/tags/##' | sort -V | tail -n 1)"
+          release="$(gh release view "frontend-$tag" -R "$GITHUB_REPOSITORY" --json isDraft,createdAt,body 2>/dev/null || true)"
+          if [[ "$(jq -r '.isDraft?' <<<"${release:-null}")" != "true" ]]; then
+            echo "$tag needs no reminder"
+            exit 0
+          fi
+          hours=$(((${NOW:-$(date +%s)} - $(jq -r '.createdAt | fromdateiso8601' <<<"$release")) / 3600))
+          if ((hours < 2 || hours > 24 || hours % 3 != 2)); then
+            echo "$tag failed ${hours}h ago; no reminder this hour"
+            exit 0
+          fi
+          run="$(jq -r '.body' <<<"$release" | grep -oE 'https://[^ ]+/actions/runs/[0-9]+' | head -n 1 || true)"
+          jq -nc --arg tag "$tag" --arg run "$run" '{group: "custom-frontend", tag: $tag, run: $run}' |
+            curl -fsS -m 20 -X POST -H 'Content-Type: application/json' --data @- "$T3_FIX_WEBHOOK" >/dev/null
+          echo "$tag failed ${hours}h ago; woke the fix-it task"
