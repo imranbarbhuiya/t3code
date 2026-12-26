@@ -102,9 +102,16 @@ jobs:
         working-directory: apps/web
         run: |
           set -euo pipefail
+          # This checks shared packages with the web app's settings, but upstream checks each with
+          # its own, so only errors inside apps/web count. The patch changes nothing else.
           if ! out="$(vp exec effect-tsgo tsrs --noEmit 2>&1)"; then
-            printf '%s\n' "$out" | grep -v 'suggestion TS' || true
-            exit 1
+            errors="$(grep 'error TS' <<<"$out" || true)"
+            web_errors="$(grep -v '^\.\./' <<<"$errors" || true)"
+            if [[ -z "$errors" || -n "$web_errors" ]]; then
+              grep -v 'suggestion TS' <<<"$out" || true
+              exit 1
+            fi
+            echo "::notice::Ignored $(wc -l <<<"$errors") type errors outside apps/web"
           fi
           # The unit tests the patch adds or changes, plus the sidebar logic it builds on.
           mapfile -t patch_tests < <(git diff --name-only --relative "$TAG" HEAD -- src |
