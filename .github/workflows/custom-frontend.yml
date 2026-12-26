@@ -151,9 +151,10 @@ jobs:
           fi
 
   # The fix-it task can be cut off, for example when T3 Code restarts. While the newest nightly
-  # stays failed, wake the task again about every 3 hours for a day.
+  # stays failed, wake the task again for a day, at most every 3 hours. GitHub skips many of the
+  # hourly runs, so the draft release's notes keep the time of the last reminder.
   remind:
-    if: github.event_name == 'schedule'
+    if: ${{ !inputs.rebuild }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -168,12 +169,16 @@ jobs:
             echo "$tag needs no reminder"
             exit 0
           fi
-          hours=$(((${NOW:-$(date +%s)} - $(jq -r '.createdAt | fromdateiso8601' <<<"$release")) / 3600))
-          if ((hours < 2 || hours > 24 || hours % 3 != 2)); then
-            echo "$tag failed ${hours}h ago; no reminder this hour"
+          now="$(date +%s)"
+          failed="$(jq -r '.createdAt | fromdateiso8601' <<<"$release")"
+          last="$(jq -r '.body | [scan("Reminded at ([0-9]+)")[0] | tonumber] | max // 0' <<<"$release")"
+          if ((now - failed < 7200 || now - failed > 86400 || now - last < 10800)); then
+            echo "$tag failed $(((now - failed) / 60)) minutes ago; no reminder now"
             exit 0
           fi
           run="$(jq -r '.body' <<<"$release" | grep -oE 'https://[^ ]+/actions/runs/[0-9]+' | head -n 1 || true)"
           jq -nc --arg tag "$tag" --arg run "$run" '{group: "custom-frontend", tag: $tag, run: $run}' |
             curl -fsS -m 20 -X POST -H 'Content-Type: application/json' --data @- "$T3_FIX_WEBHOOK" >/dev/null
-          echo "$tag failed ${hours}h ago; woke the fix-it task"
+          gh release edit "frontend-$tag" -R "$GITHUB_REPOSITORY" --draft \
+            --notes "$(jq -r '.body' <<<"$release")"$'\n'"Reminded at $now" >/dev/null
+          echo "$tag failed $(((now - failed) / 60)) minutes ago; woke the fix-it task"
